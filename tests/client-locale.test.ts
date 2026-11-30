@@ -20,7 +20,7 @@ const REQUIRED_KEYS = [
   'signIn', 'signInAgain', 'cancel', 'waiting', 'openLink', 'success', 'failed', 'denied', 'timeout', 'remote',
   'panel', 'modelsPanel', 'modelsSub', 'gotoModels', 'gotoConsole', 'backToConsole', 'consoleTitle',
   'accountCard', 'signedIn', 'signedOut', 'connected', 'signedOutLead', 'signinTitle', 'signinDesc',
-  'account', 'plan', 'paygoBadge', 'noPlanBadge', 'unknown', 'whoamiFailed',
+  'account', 'plan', 'paygoBadge', 'noPlanBadge', 'unknown', 'whoamiFailed', 'keyExpired',
   'signOut', 'signOutWorking', 'logoutRevoked', 'logoutRemoved', 'logoutNone', 'logoutExternal',
   'quotaCard', 'quotaRemain', 'quotaUsed', 'quotaPoints', 'quotaUsedShare', 'quotaNoteUsd', 'quotaNoteUnknown',
   'quotaNeedsLogin', 'quotaUnavailable', 'walletBalance', 'walletBalanceTitle', 'walletLow',

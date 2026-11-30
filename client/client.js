@@ -87,6 +87,7 @@ window.__ModuleLoader__.load({
         noPlanBadge: '无套餐',
         unknown: '未知',
         whoamiFailed: '账号信息获取失败',
+        keyExpired: '这把 key 已被 Tako 拒绝（401/403），插件已停止自动轮询；请重新登录或粘贴新 key',
         signOut: '退出',
         signOutWorking: '退出中…',
         logoutRevoked: '已在 Tako 吊销这个 key，并从 dsh 凭据中删除',
@@ -462,6 +463,7 @@ window.__ModuleLoader__.load({
         noPlanBadge: 'No plan',
         unknown: 'unknown',
         whoamiFailed: 'Could not fetch the account',
+        keyExpired: 'Tako rejected this key (401/403); the plugin stopped polling automatically — sign in again or paste a fresh key',
         signOut: 'Sign out',
         signOutWorking: 'Signing out…',
         logoutRevoked: 'The key was revoked on Tako and removed from dsh credentials',
@@ -1745,25 +1747,68 @@ window.__ModuleLoader__.load({
       return Promise.resolve(false)
     }
 
-    /** Each view publishes only its latest status read; replacement and unload abort older reads. */
+    /**
+     * One shared status read for every view: fresh answers are reused inside
+     * the TTL, concurrent loads join the same in-flight request, and only a
+     * credential change bypasses the TTL. The sidebar footer, the models view
+     * and the console all subscribe — without this sharing, three overlapping
+     * readers plus a re-read on every window focus multiplied the upstream
+     * polling during the 2026-11-30 rate-limit incident.
+     */
+    const STATUS_TTL_MS = 60_000
+    // The epoch stamps cache writes and in-flight requests: a credential change
+    // bumps it, so a read started for the old key can neither be joined nor
+    // write the cache afterwards.
+    let statusSharedEpoch = 0
+    let statusSharedCache = { at: 0, epoch: 0, value: undefined }
+    let statusSharedInFlight
+    const readStatusShared = force => {
+      if (!force && statusSharedCache.value !== undefined && Date.now() - statusSharedCache.at < STATUS_TTL_MS) {
+        return Promise.resolve(statusSharedCache.value)
+      }
+      if (statusSharedInFlight !== undefined && statusSharedInFlight.epoch === statusSharedEpoch) return statusSharedInFlight.promise
+      const epoch = statusSharedEpoch
+      const promise = call('GET', STATUS_ROUTE).then(
+        value => {
+          if (epoch === statusSharedEpoch) statusSharedCache = { at: Date.now(), epoch, value }
+          return value
+        },
+        error => { throw error },
+      )
+      const flight = { epoch, promise }
+      statusSharedInFlight = flight
+      void promise.finally(() => {
+        if (statusSharedInFlight === flight) statusSharedInFlight = undefined
+      })
+      return promise
+    }
+    /** Credential writes and logout must drop the TTL reuse so the next read re-hits the host. */
+    const invalidateStatusShared = () => {
+      statusSharedEpoch += 1
+      statusSharedCache = { at: 0, epoch: statusSharedEpoch, value: undefined }
+    }
+    // Registered once at module scope so even a credential change with no view
+    // mounted still kills the cache.
+    window.addEventListener('dsh-tako-credential', () => invalidateStatusShared())
+
+    /** Each view publishes only its latest status read; newer loads replace and unload aborts publishing. */
     function useStatusReader(onStatus, onError) {
-      const controller = useRef(undefined)
+      const generation = useRef(0)
       const mounted = useRef(true)
-      const invalidate = () => { controller.current?.abort() }
       useEffect(() => {
         mounted.current = true
-        return () => { mounted.current = false; invalidate() }
+        return () => { mounted.current = false; generation.current += 1 }
       }, [])
-      const load = async () => {
+      const invalidate = () => { generation.current += 1 }
+      const load = async force => {
         if (!mounted.current) return
-        invalidate()
-        const request = new AbortController()
-        controller.current = request
+        const request = generation.current + 1
+        generation.current = request
         try {
-          const next = await call('GET', STATUS_ROUTE, undefined, request.signal)
-          if (!request.signal.aborted) onStatus(next)
+          const next = await readStatusShared(force === true)
+          if (mounted.current && generation.current === request) onStatus(next)
         } catch (error) {
-          if (!request.signal.aborted) onError(error)
+          if (mounted.current && generation.current === request) onError(error)
         }
       }
       return { load, invalidate }
@@ -1771,13 +1816,15 @@ window.__ModuleLoader__.load({
 
     function useStatusRefresh(load) {
       useEffect(() => {
-        const refresh = () => { void load() }
+        // A credential change means the cache is dead: bypass the TTL (the
+        // module-scope listener already invalidated it). Window focus no
+        // longer re-reads at all — the footer sits on screen the whole
+        // session and focus re-reads are what multiplied the polling.
+        const refresh = () => { void load(true) }
         window.addEventListener('dsh-tako-credential', refresh)
-        window.addEventListener('focus', refresh)
-        refresh()
+        void load()
         return () => {
           window.removeEventListener('dsh-tako-credential', refresh)
-          window.removeEventListener('focus', refresh)
         }
       }, [])
     }
@@ -3269,11 +3316,15 @@ window.__ModuleLoader__.load({
       const [refreshing, setRefreshing] = useState(false)
       const alive = useRef(true)
       useEffect(() => () => { alive.current = false }, [])
-      const load = async next => {
+      const load = async (next, fresh) => {
         if (refreshing) return
         setRefreshing(true)
         try {
-          const query = (next ?? model) === '' ? '' : `?model=${encodeURIComponent(next ?? model)}`
+          // Manual refreshes ask the host to bypass its 60s log cache; model
+          // re-filters stay cache-cheap. The refresh button is the only one
+          // that pays upstream, and the 429/401 gate still applies to it.
+          const chosen = next ?? model
+          const query = `?fresh=${fresh === true ? '1' : '0'}${chosen === '' ? '' : `&model=${encodeURIComponent(chosen)}`}`
           const result = await call('GET', LOGS_ROUTE + query)
           if (!alive.current) return
           if (result && result.ok === true) { setLogs(result.logs || []); setError(undefined) }
@@ -3298,7 +3349,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, t('logsModel')),
               models.map(m => h('option', { key: m.id, value: m.id }, m.id))),
-            h('button', { type: 'button', className: 'tk-btn tk-btn-sm', 'data-testid': 'dsh-tako-logs-refresh', disabled: refreshing, onClick: () => { void load() } }, refreshing ? t('logsLoading') : t('logsRefresh')))),
+            h('button', { type: 'button', className: 'tk-btn tk-btn-sm', 'data-testid': 'dsh-tako-logs-refresh', disabled: refreshing, onClick: () => { void load(undefined, true) } }, refreshing ? t('logsLoading') : t('logsRefresh')))),
         error !== undefined
           ? h('div', { role: 'alert', style: { ...muted, fontSize: '13px' }, 'data-testid': 'dsh-tako-logs-error' }, error === 'not-configured' ? t('logsNeedLogin') : `${t('loadFailed')}: ${error}`)
           : logs === undefined
@@ -3953,7 +4004,9 @@ window.__ModuleLoader__.load({
                   h('button', { key: 'diag', type: 'button', className: 'tk-btn tk-btn-sm', 'data-testid': 'dsh-tako-copy-diagnostics', onClick: () => { void copyDiagnostics() } }, diagCopied ? t('diagCopied') : t('diagCopy')),
                   h('button', { key: 'in', type: 'button', className: 'tk-btn tk-btn-sm tk-btn-pri', 'data-testid': 'dsh-tako-console-sign-in', disabled: login.busy, onClick: login.start }, t('signIn')),
                 ])),
-        status && status.meError ? h('div', { role: 'status', style: { fontSize: '12px', color: 'var(--tk-warn)' } }, `${t('whoamiFailed')}: ${status.meError}`) : null,
+        status && status.keyInvalid === true
+          ? h('div', { role: 'alert', 'data-testid': 'dsh-tako-key-invalid', style: { fontSize: '12px', color: 'var(--tk-err)', overflowWrap: 'anywhere' } }, t('keyExpired'))
+          : status && status.meError ? h('div', { role: 'status', style: { fontSize: '12px', color: 'var(--tk-warn)' } }, `${t('whoamiFailed')}: ${status.meError}`) : null,
         LoginProgress({ state: login.state, t }),
         logoutNote !== undefined ? h('div', { role: 'status', style: { fontSize: '12px' } }, logoutNote) : null)
 
@@ -3998,7 +4051,7 @@ window.__ModuleLoader__.load({
             hero,
             statusError !== undefined ? h('div', { role: 'alert', className: 'tk-alert err' },
               `${t('loadFailed')}: ${statusError}`,
-              h('button', { type: 'button', className: 'tk-btn tk-btn-sm', onClick: () => { void loadStatus(); void loadCatalog() } }, t('retry'))) : null,
+              h('button', { type: 'button', className: 'tk-btn tk-btn-sm', onClick: () => { invalidateStatusShared(); void loadStatus(true); void loadCatalog() } }, t('retry'))) : null,
             subtabs,
             bodyNode,
             h(UpdateFooter, { t }))))

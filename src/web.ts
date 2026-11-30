@@ -19,7 +19,8 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { TakoModel, TakoModelCard } from './catalog.ts'
 import type { BrowserLoginHandle, BrowserLoginOptions, TakoIdentity } from './login.ts'
-import { defaultDeviceName, fetchMe, fetchUserQuota, maskKey, revokeKey, startBrowserLogin, TakoLoginError, type TakoPlanQuota } from './login.ts'
+import { defaultDeviceName, fetchKeyId, fetchMe, fetchUserQuota, maskKey, revokeKey, startBrowserLogin, TakoLoginError, type TakoPlanQuota } from './login.ts'
+import { isAuthFailure, isRateLimited, parseRetryAfter, rateLimitDelayMs, UpstreamHttpError, upstreamRetryAfterMs, upstreamStatus as upstreamStatusOf } from './upstream.ts'
 import { refreshTakoSearchPin } from './search.ts'
 import { normalizeOrigin } from './shared.ts'
 import { createUpdateService, profileFromPluginPath, type PluginManagerLike } from './upgrade.ts'
@@ -396,8 +397,18 @@ export type ConsoleIdentity = Pick<TakoIdentity, 'userName' | 'planName' | 'quot
 
 export type { TakoPlanQuota }
 
-/** How long a `whoami` answer stays fresh, so opening the panel does not hit Tako each time. */
-export const STATUS_CACHE_MS = 45_000
+/**
+ * How long a `whoami` answer stays fresh, so opening the panel does not hit
+ * Tako each time. Two minutes caps the steady-state cost of an open console
+ * (and of the sidebar quota footer re-reading on every window focus) at
+ * thirty refreshes per hour instead of one every few seconds.
+ */
+export const STATUS_CACHE_MS = 120_000
+
+/** How long the token-usage aggregate stays fresh. */
+export const USAGE_CACHE_MS = 120_000
+/** How long the key's request log stays fresh; `?fresh=1` bypasses it for the manual refresh button. */
+export const LOGS_CACHE_MS = 60_000
 
 /** The slice of the installation's settings service the config route uses. */
 export interface ConsoleSettings {
@@ -433,6 +444,28 @@ interface StatusCache {
   meError: string | undefined
   plan: TakoPlanQuota | null
   planError: string | undefined
+  /** HTTP 401/403 seen on this refresh: the key is dead until the credential changes. */
+  authFailed?: boolean
+  /** HTTP 429 seen on this refresh, with the cooldown end in epoch ms. */
+  rateLimitedUntil?: number
+}
+
+/**
+ * Per-key retry gate. A live incident (2026-11-30) had one host hammering
+ * Tako 500+ times in an hour — 173 of them 401s retried every few seconds —
+ * until the shared IP rate limit took the user's browser session down with it:
+ *
+ * - `invalid`: 401/403 answers mean the key is dead. Nothing upstream will
+ *   change that, so all polling stops until the credential itself changes
+ *   (or a fresh paste verifies a key successfully).
+ * - `cooldownUntil`/`consecutive429`: 429 answers mean back off. The upstream
+ *   `Retry-After` wins; otherwise consecutive hits back off exponentially
+ *   (30s doubling to a 5-minute cap) and a success resets the count.
+ */
+interface KeyGate {
+  invalid?: boolean
+  cooldownUntil?: number
+  consecutive429?: number
 }
 
 /**
@@ -456,6 +489,79 @@ export function createConsoleService(options: ConsoleServiceOptions): {
   const now = options.now ?? Date.now
   let cache: StatusCache | undefined
 
+  const gates = new Map<string, KeyGate>()
+  const keyIds = new Map<string, string>()
+  /** The stats-side id is stable for the key's lifetime; resolving it once per key halves the apiStats traffic. */
+  const keyIdFor = async (fingerprint: string, key: string): Promise<string> => {
+    const cached = keyIds.get(fingerprint)
+    if (cached !== undefined) return cached
+    const id = await fetchKeyId(origin, key, options.fetch)
+    keyIds.set(fingerprint, id)
+    return id
+  }
+  const noteError = (gate: KeyGate, error: unknown): void => {
+    if (isAuthFailure(error)) gate.invalid = true
+    if (isRateLimited(error)) {
+      gate.consecutive429 = (gate.consecutive429 ?? 0) + 1
+      const retryAfter = upstreamRetryAfterMs(error)
+      const delay = retryAfter !== undefined && retryAfter > 0 ? retryAfter : rateLimitDelayMs(gate.consecutive429)
+      gate.cooldownUntil = Math.max(gate.cooldownUntil ?? 0, now() + delay)
+    }
+  }
+  const noteSuccess = (gate: KeyGate): void => {
+    gate.consecutive429 = 0
+    gate.cooldownUntil = undefined
+  }
+  /** Pasting a key that verifies (or removing the credential) clears the gates of the key that is no longer stored. */
+  const resetKeyState = (): void => {
+    gates.clear()
+    keyIds.clear()
+  }
+
+  /** The answer shape shared by the fresh-cache, the refreshed and the gated paths. */
+  const statusPayload = (maskedKey: string, entry: Omit<StatusCache, 'fingerprint' | 'at'>): Record<string, unknown> => ({
+    consoleApiVersion: CONSOLE_API_VERSION,
+    configured: true, origin, baseURL: origin, maskedKey, credential: options.apiKeyEnv, me: entry.me, plan: entry.plan,
+    ...(entry.meError === undefined ? {} : { meError: entry.meError }),
+    ...(entry.planError === undefined ? {} : { planError: entry.planError }),
+    ...(entry.authFailed === true ? { keyInvalid: true } : {}),
+    ...(entry.rateLimitedUntil !== undefined && entry.rateLimitedUntil > now() ? { rateLimitedUntil: entry.rateLimitedUntil } : {}),
+  })
+
+  /** One upstream status refresh at a time per key; concurrent reads join the same flight. */
+  let statusInFlight: { fingerprint: string, promise: Promise<void> } | undefined
+  const refreshStatus = async (fingerprint: string, key: string): Promise<void> => {
+    const gate = gates.get(fingerprint) ?? {}
+    gates.set(fingerprint, gate)
+    const entry: StatusCache = { fingerprint, at: now(), me: null, meError: undefined, plan: null, planError: undefined }
+    try {
+      entry.me = identityOf(await fetchMe(origin, key, options.fetch))
+    } catch (error: unknown) {
+      entry.meError = error instanceof Error ? error.message : String(error)
+      noteError(gate, error)
+    }
+    // A dead key cannot answer the quota endpoints either: skip them instead
+    // of converting one 401 into three more per refresh.
+    if (gate.invalid !== true) {
+      try {
+        entry.plan = await fetchUserQuota(origin, key, options.fetch, await keyIdFor(fingerprint, key))
+      } catch (error: unknown) {
+        entry.planError = error instanceof Error ? error.message : String(error)
+        // A cached id may outlive the stats row; do not trust it into the next
+        // refresh — but a rate limit says nothing about the id's validity.
+        const status = upstreamStatusOf(error)
+        if (status !== undefined && status !== 429 && status < 500) keyIds.delete(fingerprint)
+        noteError(gate, error)
+      }
+    }
+    // Only a fully clean refresh proves the limiter let go: the legs hit
+    // independent endpoints, so one success must not erase the other's 429.
+    if (entry.meError === undefined && entry.planError === undefined) noteSuccess(gate)
+    if (gate.invalid === true) entry.authFailed = true
+    if (gate.cooldownUntil !== undefined && gate.cooldownUntil > now()) entry.rateLimitedUntil = gate.cooldownUntil
+    cache = entry
+  }
+
   const handleStatus = async (): Promise<Response> => {
     const credentials = options.credentials()
     if (credentials === undefined) return json({ consoleApiVersion: CONSOLE_API_VERSION, configured: false })
@@ -471,34 +577,36 @@ export function createConsoleService(options: ConsoleServiceOptions): {
     const fingerprint = createHash('sha256').update(current.value).digest('hex')
     // A display mask is not an account identity. Neither the key nor its fingerprint leaves the host.
     if (cache !== undefined && cache.fingerprint === fingerprint && now() - cache.at < cacheMs) {
-      return json({
-        consoleApiVersion: CONSOLE_API_VERSION,
-        configured: true, origin, baseURL: origin, maskedKey, credential: options.apiKeyEnv, me: cache.me, plan: cache.plan,
-        ...(cache.meError === undefined ? {} : { meError: cache.meError }),
-        ...(cache.planError === undefined ? {} : { planError: cache.planError }),
-      })
+      return json(statusPayload(maskedKey, cache))
     }
-    let me: ConsoleIdentity | null = null
-    let meError: string | undefined
-    let plan: TakoPlanQuota | null = null
-    let planError: string | undefined
-    try {
-      me = identityOf(await fetchMe(origin, current.value, options.fetch))
-    } catch (error: unknown) {
-      meError = error instanceof Error ? error.message : String(error)
+    const gate = gates.get(fingerprint)
+    const blockedAuth = gate?.invalid === true
+    const blockedRate = gate?.cooldownUntil !== undefined && gate.cooldownUntil > now()
+    if (blockedAuth || blockedRate) {
+      // Gated: never touch Tako. Serve the last refresh — even an error view —
+      // or synthesize one, and mark it, so the console can say "sign in again"
+      // instead of silently hammering.
+      const base = cache !== undefined && cache.fingerprint === fingerprint
+        ? cache
+        : { fingerprint, at: now(), me: null, plan: null, meError: undefined, planError: undefined }
+      const entry: StatusCache = { ...base, authFailed: blockedAuth, rateLimitedUntil: blockedRate ? gate?.cooldownUntil : undefined }
+      if (blockedAuth && entry.meError === undefined) entry.meError = 'the stored key was rejected (HTTP 401/403); sign in again or paste a fresh key'
+      if (blockedRate && entry.planError === undefined && entry.meError === undefined) entry.planError = `rate limited by Tako (HTTP 429); retrying after ${new Date(gate!.cooldownUntil!).toISOString()}`
+      return json(statusPayload(maskedKey, entry))
     }
-    try {
-      plan = await fetchUserQuota(origin, current.value, options.fetch)
-    } catch (error: unknown) {
-      planError = error instanceof Error ? error.message : String(error)
+    if (statusInFlight?.fingerprint === fingerprint) {
+      await statusInFlight.promise
+    } else {
+      const promise = refreshStatus(fingerprint, current.value)
+      statusInFlight = { fingerprint, promise }
+      try {
+        await promise
+      } finally {
+        if (statusInFlight?.promise === promise) statusInFlight = undefined
+      }
     }
-    cache = { fingerprint, at: now(), me, meError, plan, planError }
-    return json({
-      consoleApiVersion: CONSOLE_API_VERSION,
-      configured: true, origin, baseURL: origin, maskedKey, credential: options.apiKeyEnv, me, plan,
-      ...(meError === undefined ? {} : { meError }),
-      ...(planError === undefined ? {} : { planError }),
-    })
+    const entry = cache ?? { fingerprint, at: now(), me: null, plan: null, meError: undefined, planError: undefined }
+    return json(statusPayload(maskedKey, entry))
   }
 
   const handleLogout = async (): Promise<Response> => {
@@ -512,6 +620,7 @@ export function createConsoleService(options: ConsoleServiceOptions): {
     }
     if (current === undefined) return json({ ok: true, action: 'not-configured' })
     cache = undefined
+    resetKeyState()
     // Same rule as the logout CLI: a key from the environment is not ours to revoke or delete.
     if (current.source !== 'file') return json({ ok: true, action: 'external', source: current.source })
     let revoked = false
@@ -563,6 +672,7 @@ export function createConsoleService(options: ConsoleServiceOptions): {
       }
       if (current === undefined) return json({ ok: true, action: 'not-configured' })
       cache = undefined
+      resetKeyState()
       // An environment or .env key belongs to whoever set it there; the plugin does not delete it.
       if (current.source !== 'file') return json({ ok: true, action: 'external', source: current.source })
       await credentials.unset(options.apiKeyEnv)
@@ -584,6 +694,7 @@ export function createConsoleService(options: ConsoleServiceOptions): {
     }
     await credentials.set(options.apiKeyEnv as never, candidate)
     cache = undefined
+    resetKeyState()
     options.onCredentialChange?.()
     options.logger.info('Tako console stored key %s as %s', maskKey(candidate), options.apiKeyEnv)
     return json({ ok: true, maskedKey: maskKey(candidate), credential: options.apiKeyEnv, me })
@@ -613,12 +724,58 @@ export function createConsoleService(options: ConsoleServiceOptions): {
     } catch {
       body = undefined
     }
-    if (!response.ok || body === undefined) throw new Error(`HTTP ${response.status}`)
+    // The error keeps the HTTP status and the Retry-After, so the gate can
+    // stop polling a dead key (401/403) or cool down on a rate limit (429).
+    if (!response.ok || body === undefined) {
+      throw new UpstreamHttpError(`HTTP ${response.status}`, response.status, parseRetryAfter(response))
+    }
     return body
   }
 
   const bearer = (key: string): RequestInit => ({ headers: { authorization: `Bearer ${key}` } })
-  const post = (payload: unknown): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+
+  /** A gate lookup for the key behind `fingerprint`, creating it on demand. */
+  const gateFor = (fingerprint: string): KeyGate => {
+    let gate = gates.get(fingerprint)
+    if (gate === undefined) {
+      gate = {}
+      gates.set(fingerprint, gate)
+    }
+    return gate
+  }
+  /** True when the key is dead or cooling down; every upstream leg must then be skipped. */
+  const gateBlocked = (gate: KeyGate): boolean =>
+    gate.invalid === true || (gate.cooldownUntil !== undefined && gate.cooldownUntil > now())
+
+  /**
+   * The raw upstream rows of `/api/log/token`, cached briefly per key and
+   * deduplicated in flight, so the Requests tab can re-filter by model without
+   * paying upstream each time.
+   */
+  let logsCache: { fingerprint: string, at: number, body: Record<string, unknown> } | undefined
+  let logsInFlight: { fingerprint: string, promise: Promise<Record<string, unknown>> } | undefined
+  const fetchLogRows = async (fingerprint: string, key: string): Promise<Record<string, unknown>> => {
+    if (logsInFlight?.fingerprint === fingerprint) return logsInFlight.promise
+    const promise = (async () => {
+      const gate = gateFor(fingerprint)
+      try {
+        // `/api/log/token` is canonical WITHOUT a slash; the slashed form is the one that 301s.
+        const body = await fetchJson(`${origin}/api/log/token`, bearer(key))
+        logsCache = { fingerprint, at: now(), body }
+        noteSuccess(gate)
+        return body
+      } catch (error: unknown) {
+        noteError(gate, error)
+        throw error
+      }
+    })()
+    logsInFlight = { fingerprint, promise }
+    try {
+      return await promise
+    } finally {
+      if (logsInFlight?.promise === promise) logsInFlight = undefined
+    }
+  }
 
   /**
    * `GET /api/log/token` answers with this key's own recent requests; the
@@ -629,48 +786,75 @@ export function createConsoleService(options: ConsoleServiceOptions): {
   const handleLogs = async (request: Request): Promise<Response> => {
     const current = await resolveKey()
     if (current === undefined) return json({ ok: false, code: 'not-configured' })
-    const model = new URL(request.url).searchParams.get('model')
-    try {
-      const body = await fetchJson(`${origin}/api/log/token`, bearer(current.value))
-      const rows = Array.isArray(body.data) ? body.data : []
-      const logs = rows
-        .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
-        .map(row => ({
-          id: row.id,
-          createdAt: row.created_at,
-          type: row.type,
-          modelName: row.model_name,
-          promptTokens: row.prompt_tokens,
-          completionTokens: row.completion_tokens,
-          quota: row.quota,
-          useTime: row.use_time,
-          isStream: row.is_stream,
-          requestId: row.request_id,
-          channelName: row.channel_name,
-          ip: row.ip,
-          tokenName: row.token_name,
-          group: row.group,
-        }))
-        .filter(row => model === null || model === '' || row.modelName === model)
-      return json({ ok: true, logs })
-    } catch (error: unknown) {
-      return json({ ok: false, code: 'upstream', message: error instanceof Error ? error.message : String(error) }, 502)
+    const url = new URL(request.url)
+    const model = url.searchParams.get('model')
+    const fingerprint = createHash('sha256').update(current.value).digest('hex')
+    const gate = gateFor(fingerprint)
+    const fresh = url.searchParams.get('fresh') === '1'
+    let body: Record<string, unknown> | undefined
+    const cached = logsCache?.fingerprint === fingerprint && now() - logsCache.at < LOGS_CACHE_MS ? logsCache.body : undefined
+    if (!fresh && cached !== undefined) {
+      body = cached
+    } else if (gateBlocked(gate)) {
+      // Gated: serve the stale cache if there is one; never touch upstream.
+      if (cached !== undefined) body = cached
+      else if (logsCache?.fingerprint === fingerprint) body = logsCache.body
+      else {
+        const code = gate.invalid === true ? 'key-invalid' : 'rate-limited'
+        const message = gate.invalid === true
+          ? 'the stored key was rejected (HTTP 401/403); sign in again or paste a fresh key'
+          : 'rate limited by Tako (HTTP 429); try again later'
+        return json({ ok: false, code, message }, gate.invalid === true ? 401 : 429)
+      }
+    } else {
+      try {
+        body = await fetchLogRows(fingerprint, current.value)
+      } catch (error: unknown) {
+        if (logsCache?.fingerprint === fingerprint) body = logsCache.body
+        else return json({ ok: false, code: 'upstream', message: error instanceof Error ? error.message : String(error) }, 502)
+      }
     }
+    const rows = Array.isArray(body.data) ? body.data : []
+    const logs = rows
+      .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
+      .map(row => ({
+        id: row.id,
+        createdAt: row.created_at,
+        type: row.type,
+        modelName: row.model_name,
+        promptTokens: row.prompt_tokens,
+        completionTokens: row.completion_tokens,
+        quota: row.quota,
+        useTime: row.use_time,
+        isStream: row.is_stream,
+        requestId: row.request_id,
+        channelName: row.channel_name,
+        ip: row.ip,
+        tokenName: row.token_name,
+        group: row.group,
+      }))
+      .filter(row => model === null || model === '' || row.modelName === model)
+    return json({ ok: true, logs })
   }
 
   /**
-   * Three independent views of the same key: `/api/usage/token` (quota,
-   * model allowlist, expiry), and the apiStats `user-stats`/`user-model-stats`
+   * The usage aggregation for one key: `/api/usage/token/` (quota, model
+   * allowlist, expiry) plus the apiStats `user-stats`/`user-model-stats`
    * aggregate (today's spend per model). Each leg degrades to its own error
-   * field so one flaky endpoint does not blank the others.
+   * field so one flaky endpoint does not blank the others; a leg that proves
+   * the key dead (401/403) stops the remaining legs for that refresh.
    */
-  const handleUsage = async (): Promise<Response> => {
-    const current = await resolveKey()
-    if (current === undefined) return json({ ok: false, code: 'not-configured' })
+  const fetchUsageView = async (fingerprint: string, key: string): Promise<Record<string, unknown>> => {
     const out: Record<string, unknown> = { ok: true }
+    const gate = gateFor(fingerprint)
+    // Inner legs already share the outcome with the outer leg; note once.
+    const skip = (error: unknown): string => error instanceof Error ? error.message : String(error)
+    const record = (error: unknown): string => { noteError(gate, error); return skip(error) }
 
     const usageToken = (async () => {
-      const body = await fetchJson(`${origin}/api/usage/token`, bearer(current.value))
+      if (gateBlocked(gate)) throw new Error('suppressed')
+      // `/api/usage/token/` keeps its trailing slash: without it every read pays a 301 and doubles the rate-limit cost.
+      const body = await fetchJson(`${origin}/api/usage/token/`, bearer(key))
       const data = typeof body.data === 'object' && body.data !== null ? body.data as Record<string, unknown> : {}
       out.token = {
         name: data.name,
@@ -685,28 +869,35 @@ export function createConsoleService(options: ConsoleServiceOptions): {
         modelLimitsEnabled: data.model_limits_enabled,
         expiresAt: data.expires_at,
       }
-    })().catch((error: unknown) => { out.token = null; out.tokenError = error instanceof Error ? error.message : String(error) })
+    })().catch((error: unknown) => {
+      if ((error as Error).message === 'suppressed') { out.token = null; out.tokenError = 'skipped: the key is invalid or rate limited'; return }
+      out.token = null
+      out.tokenError = record(error)
+    })
 
     const stats = (async () => {
-      const idBody = await fetchJson(`${origin}/apiStats/api/get-key-id`, post({ apiKey: current.value }))
-      const id = typeof idBody.data === 'object' && idBody.data !== null ? (idBody.data as Record<string, unknown>).id : undefined
-      if (id === undefined) throw new Error('key-id returned no id')
+      if (gateBlocked(gate)) throw new Error('suppressed')
+      const id = await keyIdFor(fingerprint, key)
+      // The stats endpoints want the key both as Bearer and in the body; the
+      // key-id round trip stays inside keyIdFor so one refresh pays it once.
       const postOwned = (payload: Record<string, unknown>): RequestInit => ({
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${current.value}` },
-        body: JSON.stringify({ ...payload, apiKey: current.value }),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({ ...payload, apiKey: key }),
       })
       const daily = (async () => {
-        const body = await fetchJson(`${origin}/apiStats/api/user-stats`, postOwned({ apiId: String(id) }))
+        if (gateBlocked(gate)) return
+        const body = await fetchJson(`${origin}/apiStats/api/user-stats`, postOwned({ apiId: id }))
         const total = typeof body.data === 'object' && body.data !== null
           ? (body.data as Record<string, unknown>).usage : undefined
         const cost = typeof total === 'object' && total !== null
           ? (total as Record<string, unknown>).total : undefined
         const usd = typeof cost === 'object' && cost !== null ? (cost as Record<string, unknown>).cost : undefined
         if (typeof usd === 'number') out.dailyCostUsd = usd
-      })().catch((error: unknown) => { out.statsError = error instanceof Error ? error.message : String(error) })
+      })().catch((error: unknown) => { out.statsError = skip(error) })
       const perModel = (async () => {
-        const body = await fetchJson(`${origin}/apiStats/api/user-model-stats`, postOwned({ apiId: String(id), period: 'daily' }))
+        if (gateBlocked(gate)) return
+        const body = await fetchJson(`${origin}/apiStats/api/user-model-stats`, postOwned({ apiId: id, period: 'daily' }))
         const rows = Array.isArray(body.data) ? body.data : []
         out.models = rows
           .filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
@@ -717,15 +908,64 @@ export function createConsoleService(options: ConsoleServiceOptions): {
             outputTokens: row.outputTokens,
             costUsd: typeof row.costs === 'object' && row.costs !== null ? (row.costs as Record<string, unknown>).total : undefined,
           }))
-      })().catch((error: unknown) => { out.modelStatsError = error instanceof Error ? error.message : String(error) })
+      })().catch((error: unknown) => { out.modelStatsError = skip(error) })
       await Promise.all([daily, perModel])
     })().catch((error: unknown) => {
-      out.statsError = error instanceof Error ? error.message : String(error)
+      // A cached id may outlive the stats row; do not trust it into the next
+      // refresh — but a rate limit says nothing about the id's validity.
+      const status = upstreamStatusOf(error)
+      if (status !== undefined && status !== 429 && status < 500) keyIds.delete(fingerprint)
+      if ((error as Error).message === 'suppressed') { out.statsError = 'skipped: the key is invalid or rate limited'; out.modelStatsError = out.statsError; return }
+      out.statsError = record(error)
       out.modelStatsError = out.statsError
     })
 
     await Promise.all([usageToken, stats])
-    return json(out)
+    // Only a fully clean fan-out proves the limiter let go.
+    if (out.tokenError === undefined && out.statsError === undefined && out.modelStatsError === undefined) noteSuccess(gate)
+    if (gate.invalid === true) out.keyInvalid = true
+    return out
+  }
+
+  let usageCache: { fingerprint: string, at: number, payload: Record<string, unknown> } | undefined
+  let usageInFlight: { fingerprint: string, promise: Promise<Record<string, unknown>> } | undefined
+
+  /**
+   * Three independent views of the same key, cached per key so the Usage and
+   * Key tabs — and two open windows — share one upstream fan-out instead of
+   * each paying it. Rate-limited or dead keys serve the stale view, or a
+   * polite error when there is none yet.
+   */
+  const handleUsage = async (): Promise<Response> => {
+    const current = await resolveKey()
+    if (current === undefined) return json({ ok: false, code: 'not-configured' })
+    const fingerprint = createHash('sha256').update(current.value).digest('hex')
+    const gate = gateFor(fingerprint)
+    if (usageCache?.fingerprint === fingerprint && now() - usageCache.at < USAGE_CACHE_MS) {
+      return json(usageCache.payload)
+    }
+    if (gateBlocked(gate)) {
+      if (usageCache?.fingerprint === fingerprint) return json(usageCache.payload)
+      const code = gate.invalid === true ? 'key-invalid' : 'rate-limited'
+      const message = gate.invalid === true
+        ? 'the stored key was rejected (HTTP 401/403); sign in again or paste a fresh key'
+        : 'rate limited by Tako (HTTP 429); try again later'
+      return json({ ok: false, code, message }, gate.invalid === true ? 401 : 429)
+    }
+    let payload: Record<string, unknown>
+    if (usageInFlight?.fingerprint === fingerprint) {
+      payload = await usageInFlight.promise
+    } else {
+      const promise = fetchUsageView(fingerprint, current.value)
+      usageInFlight = { fingerprint, promise }
+      try {
+        payload = await promise
+      } finally {
+        if (usageInFlight?.promise === promise) usageInFlight = undefined
+      }
+    }
+    usageCache = { fingerprint, at: now(), payload }
+    return json(payload)
   }
 
   /** Site announcements are public; cached briefly so opening the panel stays cheap. */
