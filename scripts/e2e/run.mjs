@@ -734,7 +734,11 @@ await testCase('n', 'console routes: /api/tako.status + /api/tako.catalog + /api
     const packedVersion = JSON.parse(readFileSync(join(work, 'tgz-extract/package/package.json'), 'utf8')).version
     const upd = await api('GET', 'api/tako.update')
     check(detail, upd.current === packedVersion, `update current=${JSON.stringify(upd.current)} equals the packed version ${packedVersion}`)
-    check(detail, (upd.upToDate === true && typeof upd.latest === 'string') || typeof upd.checkError === 'string', `update verdict -> ${JSON.stringify(upd)}`)
+    // `upToDate` itself must not be pinned: it is only true while the packed
+    // version exactly matches npm's latest release, which holds on main the
+    // day of a release and nowhere else — branches and post-release main are
+    // legitimately behind. What the route owes is a coherent verdict.
+    check(detail, (typeof upd.upToDate === 'boolean' && typeof upd.latest === 'string') || typeof upd.checkError === 'string', `update verdict -> ${JSON.stringify(upd)}`)
     const updAgain = await api('GET', 'api/tako.update')
     check(detail, JSON.stringify(updAgain) === JSON.stringify(upd), `a second update read answers the same -> ${JSON.stringify(updAgain)}`)
     if (upd.upToDate === true) {
