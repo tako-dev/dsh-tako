@@ -13,19 +13,27 @@ const ME_DATA = {
   quota: { remain: 1_000_000, used: 250_000 },
 }
 
-/** A fake Tako answering `/api/desktop/me` and `/api/desktop/revoke`. */
-function takoFetch(options: { meFails?: boolean, meStatus?: number, revokeFails?: boolean, meData?: Record<string, unknown>, logsFails?: boolean, usageFails?: boolean, statsFails?: boolean, modelStatsFails?: boolean, statusFails?: boolean } = {}) {
+/** A fake Tako answering `/api/desktop/me` and `/api/desktop/revoke`. `state` lets a test flip the server's mind mid-test. */
+function takoFetch(options: { meFails?: boolean, meStatus?: number, meRetryAfter?: number, quotaStatus?: number, keyIdStatus?: number, usageStatus?: number, logsStatus?: number, revokeFails?: boolean, meData?: Record<string, unknown>, logsFails?: boolean, usageFails?: boolean, statsFails?: boolean, modelStatsFails?: boolean, statusFails?: boolean, state?: { meStatus?: number } } = {}) {
   const revokedWith: string[] = []
+  const state = options.state ?? {}
   const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = String(input)
     if (url.endsWith('/api/desktop/me')) {
-      if (options.meFails === true) return Response.json({ success: false, error: 'invalid_token', message: 'invalid token' }, { status: 401 })
+      const status = state.meStatus ?? options.meStatus ?? (options.meFails === true ? 401 : undefined)
+      if (status !== undefined) {
+        const headers: Record<string, string> = {}
+        if (options.meRetryAfter !== undefined) headers['retry-after'] = String(options.meRetryAfter)
+        return Response.json({ success: false, error: status === 429 ? 'rate_limited' : 'invalid_token', message: status === 429 ? 'too many requests' : 'invalid token' }, { status, headers })
+      }
       return Response.json({ success: true, data: options.meData ?? ME_DATA })
     }
     if (url.endsWith('/apiStats/api/get-key-id')) {
+      if (options.keyIdStatus !== undefined) return Response.json({ success: false, error: 'invalid_token' }, { status: options.keyIdStatus })
       return Response.json({ success: true, data: { id: '7' } })
     }
     if (url.endsWith('/apiStats/api/user-quota')) {
+      if (options.quotaStatus !== undefined) return Response.json({ success: false, error: 'nope' }, { status: options.quotaStatus })
       return Response.json({
         plan: { window_cost_limit: 200, window_minutes: 300, weekly_cost_limit: 930 },
         usage: { windowCost: 12, weeklyCost: 80 },
@@ -37,6 +45,7 @@ function takoFetch(options: { meFails?: boolean, meStatus?: number, revokeFails?
       return Response.json({ success: true, data: { revoked: true } })
     }
     if (url.endsWith('/api/log/token')) {
+      if (options.logsStatus !== undefined) return Response.json({ success: false, error: 'nope' }, { status: options.logsStatus })
       if (options.logsFails === true) return Response.json({ success: false, error: 'nope' }, { status: 500 })
       return Response.json({
         success: true,
@@ -57,7 +66,8 @@ function takoFetch(options: { meFails?: boolean, meStatus?: number, revokeFails?
         ],
       })
     }
-    if (url.endsWith('/api/usage/token')) {
+    if (url.endsWith('/api/usage/token/') || url.endsWith('/api/usage/token')) {
+      if (options.usageStatus !== undefined) return Response.json({ success: false, message: 'down' }, { status: options.usageStatus })
       if (options.usageFails === true) return Response.json({ success: false, message: 'down' }, { status: 500 })
       return Response.json({
         code: true, message: 'ok',
@@ -95,8 +105,8 @@ function takoFetch(options: { meFails?: boolean, meStatus?: number, revokeFails?
       })
     }
     throw new Error(`unexpected fetch ${url}`)
-  }) as unknown as typeof fetch
-  return { fetchImpl, revokedWith }
+  })
+  return { fetchImpl: fetchImpl as unknown as typeof fetch, fetchMock: fetchImpl, revokedWith }
 }
 
 /** A settings double that mirrors the describe/mutate surface the config route uses. */
@@ -209,11 +219,11 @@ describe('console route /api/tako.status', () => {
     expect(tako.fetchImpl).toHaveBeenCalledTimes(3) // still fresh
     advance(2_000)
     await svc.handleStatus()
-    expect(tako.fetchImpl).toHaveBeenCalledTimes(6) // TTL over
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(5) // TTL over: me + user-quota; the key id is cached per key
     resolve.mockResolvedValue({ value: 'cr_0099887766554433210z', source: 'file' })
     advance(1_000)
     const body = await (await svc.handleStatus()).json()
-    expect(tako.fetchImpl).toHaveBeenCalledTimes(9) // a different key bypasses the cache
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(8) // a different key bypasses both caches
     expect(body.maskedKey).toBe('cr_****210z')
   })
 
@@ -247,6 +257,94 @@ describe('console route /api/tako.status', () => {
     expect(response.status).toBe(200)
     expect(body).toMatchObject({ configured: true, maskedKey: 'cr_****WXYZ', me: null })
     expect(body.meError).toContain('whoami failed')
+  })
+
+  it('stops polling upstream for good after a 401: no more calls past the TTL, keyInvalid marked, until the credential changes', async () => {
+    const tako = takoFetch({ meStatus: 401 })
+    const { svc, resolve, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    const first = await (await svc.handleStatus()).json()
+    expect(first.keyInvalid).toBe(true)
+    // One whoami is enough to prove the key dead: the quota fan-out is skipped in the same refresh.
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+    // Past the TTL — and arbitrarily far past it — nothing upstream happens again.
+    advance(10 * 60_000)
+    const again = await (await svc.handleStatus()).json()
+    expect(again.keyInvalid).toBe(true)
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+    advance(60 * 60_000)
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+    // A new key is a new identity: polling resumes exactly once for it.
+    resolve.mockResolvedValue({ value: 'cr_fresh_fresh_fresh_zzzz', source: 'file' })
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('a verified re-paste of the same key clears the invalid gate', async () => {
+    const state: { meStatus?: number } = { meStatus: 401 }
+    const tako = takoFetch({ state })
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    await svc.handleStatus()
+    advance(10 * 60_000)
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1) // gated: still just the first probe
+    // The user re-pastes the very same key; upstream now accepts it. The paste
+    // verifies against Tako and resets the gate, so polling resumes.
+    delete state.meStatus
+    const post = (body: unknown): Request => new Request('http://localhost/api/tako.key', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const response = await svc.handleKey(post({ key: KEY }))
+    expect(response.status).toBe(200)
+    advance(10 * 60_000)
+    const status = await (await svc.handleStatus()).json()
+    expect(status.keyInvalid).toBeUndefined()
+    expect(status.me.userName).toBe('e2e-user')
+    expect(tako.fetchMock.mock.calls.length).toBeGreaterThan(2)
+  })
+
+  it('honors Retry-After on a 429 and does not touch upstream until it passes', async () => {
+    const tako = takoFetch({ meStatus: 429, meRetryAfter: 90 })
+    // A small cache TTL keeps the cooldown — not the ordinary cache — as the binding constraint under test.
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl, statusCacheMs: 5_000 })
+    const first = await (await svc.handleStatus()).json()
+    expect(first.rateLimitedUntil).toBe(1_000 + 90_000)
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(3) // me + key-id + user-quota all hit the limit wall once
+    advance(80_000)
+    const cooling = await (await svc.handleStatus()).json()
+    expect(cooling.rateLimitedUntil).toBe(1_000 + 90_000)
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(3) // still cooling down
+    advance(50_000)
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(5) // cooldown over: one bounded refresh; key-id stays cached
+  })
+
+  it('backs off exponentially without Retry-After, capped well below the old few-seconds churn', async () => {
+    const tako = takoFetch({ meStatus: 429 })
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl, statusCacheMs: 5_000 })
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(3)
+    advance(31_000) // first backoff is 30s
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(5) // key-id stays cached: me + user-quota
+    advance(45_000) // second backoff is 60s: not yet
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(5)
+    advance(20_000)
+    await svc.handleStatus()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(7)
+  })
+
+  it('concurrent reads share one upstream refresh instead of stampeding it', async () => {
+    const tako = takoFetch()
+    const { svc } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    const [a, b, c] = await Promise.all([svc.handleStatus(), svc.handleStatus(), svc.handleStatus()])
+    for (const response of [a, b, c]) {
+      expect((await response.json()).me.userName).toBe('e2e-user')
+    }
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(3) // one refresh total, not three
   })
 })
 
@@ -458,6 +556,34 @@ describe('console route /api/tako.logs', () => {
     expect(response.status).toBe(502)
     expect(await response.json()).toMatchObject({ ok: false, code: 'upstream' })
   })
+
+  it('serves repeated reads and re-filters from the cache; ?fresh=1 pays upstream again', async () => {
+    const tako = takoFetch()
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    await svc.handleLogs(get())
+    await svc.handleLogs(get('?model=deepseek-v4-pro'))
+    await svc.handleLogs(get())
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+    advance(30_000)
+    await svc.handleLogs(get('?fresh=1'))
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(2)
+    advance(61_000)
+    await svc.handleLogs(get())
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(3) // the TTL elapsed
+  })
+
+  it('never touches upstream for logs once the key is known dead', async () => {
+    const tako = takoFetch({ logsStatus: 401 })
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    const first = await svc.handleLogs(get())
+    expect(first.status).toBe(502) // no cache yet: the upstream failure surfaces once
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+    advance(10 * 60_000)
+    const second = await svc.handleLogs(get('?fresh=1'))
+    expect(second.status).toBe(401)
+    expect((await second.json()).code).toBe('key-invalid')
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('console route /api/tako.usage', () => {
@@ -506,6 +632,53 @@ describe('console route /api/tako.usage', () => {
     expect(body2.dailyCostUsd).toBe(3.25)
     expect(body2.models).toBeUndefined()
     expect(body2.modelStatsError).toBeTruthy()
+  })
+
+  it('requests /api/usage/token/ with its trailing slash, never the 301-prone bare form', async () => {
+    const tako = takoFetch()
+    const { svc } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    const body = await (await svc.handleUsage()).json()
+    expect(body.token.name).toBe('dsh-tako@mac')
+    const usageCalls = tako.fetchMock.mock.calls.map(call => String(call[0])).filter(url => url.includes('/api/usage/token'))
+    expect(usageCalls.length).toBeGreaterThan(0)
+    for (const url of usageCalls) expect(url).toMatch(/\/api\/usage\/token\/$/)
+  })
+
+  it('caches the aggregate per key: repeated reads within the TTL cost nothing upstream', async () => {
+    const tako = takoFetch()
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    await svc.handleUsage()
+    await svc.handleUsage()
+    const first = tako.fetchMock.mock.calls.length
+    expect(first).toBe(4) // usage/token + key-id + user-stats + user-model-stats
+    advance(119_000)
+    await svc.handleUsage()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(first)
+    advance(2_000)
+    await svc.handleUsage()
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(first + 3) // key-id stays cached per key
+  })
+
+  it('joins concurrent usage reads into one fan-out', async () => {
+    const tako = takoFetch()
+    const { svc } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    await Promise.all([svc.handleUsage(), svc.handleUsage(), svc.handleUsage()])
+    expect(tako.fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
+  it('answers key-invalid without touching upstream once the key is known dead', async () => {
+    const tako = takoFetch({ usageStatus: 401 })
+    const { svc, advance } = service({ resolved: { value: KEY, source: 'file' }, fetch: tako.fetchImpl })
+    const first = await (await svc.handleUsage()).json()
+    expect(first.keyInvalid).toBe(true) // the usage/token leg proves the key dead
+    const afterFirst = tako.fetchMock.mock.calls.length
+    advance(10 * 60_000)
+    const response = await svc.handleUsage()
+    const body = await response.json()
+    // Gated: either the stale marked payload or a 401 — but never another upstream hit.
+    if (response.status === 401) expect(body.code).toBe('key-invalid')
+    else expect(body.keyInvalid).toBe(true)
+    expect(tako.fetchMock.mock.calls.length).toBe(afterFirst)
   })
 })
 

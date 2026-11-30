@@ -10,6 +10,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { hostname as osHostname } from 'node:os'
+import { parseRetryAfter } from './upstream.ts'
 
 /** OAuth client id the Tako server accepts for third-party DSH integrations. */
 export const CLIENT_ID = 'tako-connect'
@@ -145,13 +146,19 @@ export interface TakoGrant {
 
 /** A failure the CLI reports with a stable code. */
 export class TakoLoginError extends Error {
+  /** HTTP status of the upstream answer, when the failure came from one. */
+  readonly status: number | undefined
+  /** Milliseconds the upstream `Retry-After` asked for, when present. */
+  readonly retryAfterMs: number | undefined
   constructor(
     readonly code: 'denied' | 'timeout' | 'token-failed' | 'cancelled' | 'listen-failed' | 'request-failed',
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { status?: number, retryAfterMs?: number },
   ) {
     super(message, options)
     this.name = 'TakoLoginError'
+    this.status = options?.status
+    this.retryAfterMs = options?.retryAfterMs
   }
 }
 
@@ -173,7 +180,13 @@ async function readEnvelope(response: Response, what: string): Promise<Record<st
   if (!response.ok || body === undefined || body.success !== true || typeof body.data !== 'object' || body.data === null) {
     const reason = body?.error ?? body?.message ?? `HTTP ${response.status}`
     const detail = body?.message !== undefined && body.message !== reason ? ` (${body.message})` : ''
-    throw new TakoLoginError('request-failed', `${what} failed: ${reason}${detail}`)
+    // The HTTP status travels with the error so pollers can tell a dead key
+    // (401/403: stop until the credential changes) from a rate limit (429:
+    // cool down) instead of retrying every few seconds either way.
+    throw new TakoLoginError('request-failed', `${what} failed: ${reason}${detail}`, {
+      status: response.status,
+      retryAfterMs: parseRetryAfter(response),
+    })
   }
   return body.data
 }
@@ -299,11 +312,8 @@ function pickReset(record: Record<string, unknown> | undefined, ...keys: string[
   return undefined
 }
 
-/**
- * Plan 5h/weekly windows. Wallet remain on `/api/desktop/me` is a different
- * number; this is the subscription quota the site itself shows.
- */
-export async function fetchUserQuota(origin: string, key: string, fetchImpl: typeof fetch = fetch): Promise<TakoPlanQuota | null> {
+/** `POST /apiStats/api/get-key-id`: resolve the stats-side id of a key. Stable while the key lives; callers should cache it. */
+export async function fetchKeyId(origin: string, key: string, fetchImpl: typeof fetch = fetch): Promise<string> {
   const idResponse = await fetchImpl(`${origin}/apiStats/api/get-key-id`, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -318,8 +328,21 @@ export async function fetchUserQuota(origin: string, key: string, fetchImpl: typ
     const reason = typeof idBody?.error === 'string' ? idBody.error
       : typeof idBody?.message === 'string' ? idBody.message
       : `HTTP ${idResponse.status}`
-    throw new TakoLoginError('request-failed', `key-id failed: ${reason}`)
+    throw new TakoLoginError('request-failed', `key-id failed: ${reason}`, {
+      status: idResponse.status,
+      retryAfterMs: parseRetryAfter(idResponse),
+    })
   }
+  return String(id)
+}
+
+/**
+ * Plan 5h/weekly windows. Wallet remain on `/api/desktop/me` is a different
+ * number; this is the subscription quota the site itself shows. `keyId` skips
+ * the get-key-id round trip when the caller already resolved (and cached) it.
+ */
+export async function fetchUserQuota(origin: string, key: string, fetchImpl: typeof fetch = fetch, keyId?: string): Promise<TakoPlanQuota | null> {
+  const id = keyId ?? await fetchKeyId(origin, key, fetchImpl)
   const quotaResponse = await fetchImpl(`${origin}/apiStats/api/user-quota`, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json', authorization: `Bearer ${key}` },
@@ -327,9 +350,13 @@ export async function fetchUserQuota(origin: string, key: string, fetchImpl: typ
     signal: AbortSignal.timeout(20_000),
   })
   let raw: Record<string, unknown>
+  const quotaFailure = (): TakoLoginError => new TakoLoginError('request-failed', `user-quota failed: HTTP ${quotaResponse.status}`, {
+    status: quotaResponse.status,
+    retryAfterMs: parseRetryAfter(quotaResponse),
+  })
   try { raw = await quotaResponse.json() as Record<string, unknown> }
-  catch { throw new TakoLoginError('request-failed', `user-quota failed: HTTP ${quotaResponse.status}`) }
-  if (!quotaResponse.ok) throw new TakoLoginError('request-failed', `user-quota failed: HTTP ${quotaResponse.status}`)
+  catch { throw quotaFailure() }
+  if (!quotaResponse.ok) throw quotaFailure()
   const plan = isRecord(raw.plan) ? raw.plan : undefined
   const usage = isRecord(raw.usage) ? raw.usage : undefined
   const out: TakoPlanQuota = {}

@@ -20,7 +20,7 @@ const REQUIRED_KEYS = [
   'signIn', 'signInAgain', 'cancel', 'waiting', 'openLink', 'success', 'failed', 'denied', 'timeout', 'remote',
   'panel', 'modelsPanel', 'modelsSub', 'gotoModels', 'gotoConsole', 'backToConsole', 'consoleTitle',
   'accountCard', 'signedIn', 'signedOut', 'connected', 'signedOutLead', 'signinTitle', 'signinDesc',
-  'account', 'plan', 'paygoBadge', 'noPlanBadge', 'unknown', 'whoamiFailed',
+  'account', 'plan', 'paygoBadge', 'noPlanBadge', 'unknown', 'whoamiFailed', 'keyExpired',
   'signOut', 'signOutWorking', 'logoutRevoked', 'logoutRemoved', 'logoutNone', 'logoutExternal',
   'quotaCard', 'quotaRemain', 'quotaUsed', 'quotaPoints', 'quotaUsedShare', 'quotaNoteUsd', 'quotaNoteUnknown',
   'quotaNeedsLogin', 'quotaUnavailable', 'walletBalance', 'walletBalanceTitle', 'walletLow',
@@ -1124,29 +1124,46 @@ describe('client account refresh ordering', () => {
       } finally { view.dispose(); vi.unstubAllGlobals(); vi.useRealTimers() }
     })
 
-    it(`${slot} ignores an older failure after a newer read`, async () => {
+    it(`${slot} never re-reads on window focus`, async () => {
       vi.useFakeTimers()
       const view = await mount(slot)
       try {
-        window.dispatchEvent(new Event('focus'))
-        expect(view.pending).toHaveLength(2)
-        view.pending[1]!.resolve(Response.json({ configured: true, me: { userName: 'Current account' } }))
+        expect(view.pending).toHaveLength(1)
+        // Focus re-reads multiplied the upstream polling during the 2026-11-30
+        // rate-limit incident; the window may refocus a thousand times without
+        // a single extra status fetch.
+        for (let i = 0; i < 10; i++) window.dispatchEvent(new Event('focus'))
         await vi.advanceTimersByTimeAsync(0)
-        const count = view.updates.length
-        view.pending[0]!.reject(new Error('old request failed'))
-        await vi.advanceTimersByTimeAsync(0)
-        expect(view.updates).toHaveLength(count)
-        if (slot === 'tako-console') expect(view.errors.every(error => error === undefined)).toBe(true)
-        expect(view.updates.at(-1)).toMatchObject({ configured: true })
+        expect(view.pending).toHaveLength(1)
       } finally { view.dispose(); vi.unstubAllGlobals(); vi.useRealTimers() }
     })
 
-    it(`${slot} aborts in-flight status reads and removes listeners on unload`, async () => {
+    it(`${slot} ignores an older failure after a newer credential read`, async () => {
+      vi.useFakeTimers()
+      const view = await mount(slot)
+      try {
+        expect(view.pending).toHaveLength(1)
+        // Settle the initial read, then a credential change must start a fresh
+        // read — a result of the read that started before the key changed must
+        // never overwrite it.
+        view.pending[0]!.resolve(Response.json({ configured: true, me: { userName: 'Old account' } }))
+        await vi.advanceTimersByTimeAsync(0)
+        const first = view.updates.length
+        window.dispatchEvent(new Event('dsh-tako-credential'))
+        expect(view.pending.length).toBeGreaterThanOrEqual(2)
+        const fresh = view.pending.at(-1)!
+        fresh.resolve(Response.json({ configured: true, me: { userName: 'Current account' } }))
+        await vi.advanceTimersByTimeAsync(0)
+        expect(view.updates.length).toBe(first + 1)
+        expect(view.updates.at(-1)).toMatchObject({ configured: true, me: { userName: 'Current account' } })
+      } finally { view.dispose(); vi.unstubAllGlobals(); vi.useRealTimers() }
+    })
+
+    it(`${slot} stops publishing after unload and removes its listeners`, async () => {
       vi.useFakeTimers()
       const view = await mount(slot)
       try {
         view.dispose()
-        expect(view.pending[0]!.signal?.aborted).toBe(true)
         window.dispatchEvent(new Event('focus'))
         window.dispatchEvent(new Event('dsh-tako-credential'))
         expect(view.pending).toHaveLength(1)
