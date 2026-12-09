@@ -201,6 +201,44 @@ export function parseTags(tags: string | undefined): string[] {
 }
 
 /**
+ * Labels that explicitly declare a chat model does not accept image input.
+ * Compared case-insensitively with punctuation stripped, so `TextOnly`,
+ * `text-only` and `Text Only` all count.
+ */
+const TEXT_ONLY_TAGS = new Set(['textonly', 'novision', 'noimage', '纯文本'])
+
+function isTextOnlyTag(tag: string): boolean {
+  return TEXT_ONLY_TAGS.has(tag.toLowerCase().replace(/[\s_\-–—]+/g, ''))
+}
+
+/**
+ * Chat models the directory leaves untagged but that are confirmed text-only,
+ * so the image-input default must not open them. The directory intentionally
+ * keeps these cards without a `Vision` tag and without a negative label
+ * (compare `glm-5.4`, which does accept images), so the plugin carries the
+ * exclusion the way `FAMILY_DEFAULT_CONTEXT` carries the gpt-6 correction.
+ * An id leaves this list once its card publishes `input_modalities` that
+ * include `image` — the structured declaration wins.
+ */
+const TEXT_ONLY_MODEL_IDS = new Set(['glm-5.3', 'amazon-ergo'])
+
+/**
+ * Image input is the default for chat models: current listings are
+ * overwhelmingly multimodal, so a missing `Vision` label must not lock a new
+ * model out of image input. A card opts out only through an explicit
+ * declaration — structured `input_modalities` without `image`, a text-only
+ * label such as `TextOnly` / `NoVision` / `纯文本`, or a known text-only id
+ * (`glm-5.3`, `amazon-ergo`). An empty `input_modalities` array carries no
+ * information and falls through to the default.
+ */
+function supportsImageInput(model: TakoPricingModel, tags: readonly string[]): boolean {
+  if (model.input_modalities !== undefined && model.input_modalities.length > 0)
+    return model.input_modalities.includes('image')
+  if (TEXT_ONLY_MODEL_IDS.has(model.model_name.trim())) return false
+  return !tags.some(isTextOnlyTag)
+}
+
+/**
  * Read a context capacity from labels such as `272K`, `1M` or `1.05M`. Only a
  * label that is exactly a size counts, so `31B` (parameter count) is ignored.
  */
@@ -273,15 +311,12 @@ export function toModel(model: TakoPricingModel): TakoModel {
   const id = model.model_name.trim()
   const contextWindow = positiveInteger(model.context_window) ?? positiveInteger(model.context_length) ?? familyDefaultContext(id) ?? contextFromTags(tags)
   const maxTokens = positiveInteger(model.max_output_tokens)
-  const vision = model.input_modalities !== undefined
-    ? model.input_modalities.includes('image')
-    : tags.includes('Vision')
   return {
     id,
     name: id,
     ...contextWindow === undefined ? {} : { contextWindow },
     ...maxTokens === undefined ? {} : { maxTokens },
-    input: vision ? ['text', 'image'] : ['text'],
+    input: supportsImageInput(model, tags) ? ['text', 'image'] : ['text'],
     reasoningEfforts: declaredEfforts(model.reasoning_levels) ?? { ...DEFAULT_REASONING_EFFORTS },
   }
 }

@@ -63,11 +63,12 @@ describe('fixture catalog', () => {
     expect(byId(models, 'claude-fable-5-1')).not.toHaveProperty('contextWindow')
   })
 
-  it('maps the Vision tag to image input', () => {
+  it('supports image input by default, regardless of a Vision tag', () => {
     expect(byId(models, 'deepseek-v4.1-flash')?.input).toEqual(['text', 'image'])
     expect(byId(models, 'gpt-5.6')?.input).toEqual(['text', 'image'])
-    expect(byId(models, 'deepseek-v4-pro')?.input).toEqual(['text'])
-    expect(byId(models, 'hy3')?.input).toEqual(['text'])
+    // No Vision tag on either card: the default still opens image input.
+    expect(byId(models, 'deepseek-v4-pro')?.input).toEqual(['text', 'image'])
+    expect(byId(models, 'hy3')?.input).toEqual(['text', 'image'])
   })
 
   it('attaches selectable reasoning levels to every chat model', () => {
@@ -137,7 +138,7 @@ describe('catalog options', () => {
   it('deduplicates repeated ids', () => {
     const card: TakoPricingModel = { model_name: 'dup', tags: '1M', supported_endpoint_types: ['openai'] }
     expect(buildCatalog([card, { ...card, tags: '2M' }])).toEqual([{
-      id: 'dup', name: 'dup', contextWindow: 1_000_000, input: ['text'], reasoningEfforts: DEFAULT_REASONING_EFFORTS,
+      id: 'dup', name: 'dup', contextWindow: 1_000_000, input: ['text', 'image'], reasoningEfforts: DEFAULT_REASONING_EFFORTS,
     }])
   })
 })
@@ -155,6 +156,39 @@ describe('declared reasoning levels', () => {
     expect(toModel({ model_name: 'm', reasoning_levels: [] }).reasoningEfforts).toEqual(DEFAULT_REASONING_EFFORTS)
     expect(toModel({ model_name: 'm', reasoning_levels: ['ultra', 'medium', 'medium'] }).reasoningEfforts)
       .toEqual({ medium: 'medium' })
+  })
+})
+
+describe('image input default', () => {
+  it('defaults chat models to image input without any Vision metadata', () => {
+    expect(toModel({ model_name: 'new-model' }).input).toEqual(['text', 'image'])
+    expect(toModel({ model_name: 'new-model', tags: '1M,Reasoning' }).input).toEqual(['text', 'image'])
+  })
+
+  it('honors explicit text-only declarations in tags, case- and punctuation-insensitively', () => {
+    for (const tags of ['TextOnly', 'text-only', 'NoVision', 'no vision', '纯文本', '1M,TextOnly'])
+      expect(toModel({ model_name: 'm', tags }).input).toEqual(['text'])
+  })
+
+  it('honors explicit input_modalities declarations either way', () => {
+    expect(toModel({ model_name: 'm', input_modalities: ['text'] }).input).toEqual(['text'])
+    expect(toModel({ model_name: 'm', tags: 'TextOnly', input_modalities: ['text', 'image'] }).input).toEqual(['text', 'image'])
+    expect(toModel({ model_name: 'm', input_modalities: ['text', 'audio'] }).input).toEqual(['text'])
+    // An empty array carries no information and falls through to the default.
+    expect(toModel({ model_name: 'm', input_modalities: [] }).input).toEqual(['text', 'image'])
+  })
+
+  it('keeps confirmed text-only models on text even without a negative tag', () => {
+    // The directory publishes these with only a size tag and no Vision label.
+    for (const id of ['glm-5.3', 'amazon-ergo']) {
+      expect(toModel({ model_name: id, tags: '1M' }).input).toEqual(['text'])
+      expect(toModel({ model_name: ` ${id} ` }).input).toEqual(['text'])
+    }
+    // A near-id that the directory does tag as multimodal stays on the default.
+    expect(toModel({ model_name: 'glm-5.4', tags: '1M' }).input).toEqual(['text', 'image'])
+    // A structured declaration that includes image still wins over the list.
+    expect(toModel({ model_name: 'glm-5.3', tags: '1M', input_modalities: ['text', 'image'] }).input)
+      .toEqual(['text', 'image'])
   })
 })
 
