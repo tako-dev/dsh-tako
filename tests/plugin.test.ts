@@ -175,6 +175,26 @@ describe('sync', () => {
     expect((again.user().tako as { models: unknown[] }).models).toHaveLength(34)
   })
 
+  it('refreshes text-only inputs stored by older plugin versions on upgrade', async () => {
+    // A route persisted before the default-image change keeps input: ['text']
+    // in the profile layer; the next sync must rewrite it, not treat it as current.
+    const fetchImpl = okFetch()
+    const first = fakeCtx()
+    stops.push(start(first.ctx, config(), { fetch: fetchImpl }))
+    await until(() => first.mutate.mock.calls.length === 1)
+    const legacy = first.user().tako as { models: { id: string, input?: string[] }[] }
+    for (const model of legacy.models) model.input = ['text']
+    const upgraded = fakeCtx({ user: { tako: legacy as unknown as Record<string, unknown> } })
+    stops.push(start(upgraded.ctx, config(), { fetch: okFetch() }))
+    await until(() => upgraded.mutate.mock.calls.length === 1)
+    const rewritten = upgraded.user().tako as { models: { id: string, input?: string[] }[] }
+    expect(rewritten.models.length).toBeGreaterThan(0)
+    // Confirmed text-only ids stay on text; everything else is rewritten to image input.
+    for (const model of rewritten.models)
+      expect(model.input).toEqual(model.id === 'glm-5.3' ? ['text'] : ['text', 'image'])
+    expect(rewritten.models.some(model => model.id === 'glm-5.3')).toBe(true)
+  })
+
   it('leaves other providers alone', async () => {
     const fake = fakeCtx({ user: { mine: { displayName: 'Mine' } } })
     stops.push(start(fake.ctx, config(), { fetch: okFetch() }))

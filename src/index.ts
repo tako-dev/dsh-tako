@@ -65,7 +65,7 @@ export const PROVIDER = 'tako'
 /** Used only when the directory has never been reachable, so the route still appears. */
 export const FALLBACK_MODELS: TakoModel[] = [
   { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', contextWindow: 1_000_000, input: ['text', 'image'], reasoningEfforts: { ...DEFAULT_REASONING_EFFORTS } },
-  { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro', contextWindow: 1_000_000, input: ['text'], reasoningEfforts: { ...DEFAULT_REASONING_EFFORTS } },
+  { id: 'deepseek-v4-pro', name: 'deepseek-v4-pro', contextWindow: 1_000_000, input: ['text', 'image'], reasoningEfforts: { ...DEFAULT_REASONING_EFFORTS } },
 ]
 
 /** Plugin configuration. */
