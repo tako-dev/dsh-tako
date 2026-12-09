@@ -174,6 +174,28 @@ describe('structured fields', () => {
     expect(toModel({ model_name: 'v', input_modalities: ['text', 'image'] }).input).toEqual(['text', 'image'])
   })
 
+  it('reads the context_window field the live directory publishes', () => {
+    expect(toModel({ model_name: 'm', tags: '1M', context_window: 400_000 }).contextWindow).toBe(400_000)
+    expect(toModel({ model_name: 'gpt-6-sol', tags: '1.05M', context_window: 450_000 }).contextWindow).toBe(450_000)
+    // context_window wins over the legacy context_length spelling.
+    expect(toModel({ model_name: 'm', context_window: 400_000, context_length: 500_000 }).contextWindow).toBe(400_000)
+  })
+
+  it('drops media generators whose endpoint types look chat-capable', () => {
+    const openaiMedia = ['openai', 'openai-response']
+    for (const [tags, id] of [
+      ['Audio,Music,Flow', 'lyria-3.5'],
+      ['Video,Audio,3-15s,Flow', 'omni-1.2-flash'],
+      ['视频,文生视频,图生视频,1080p', 'grok-imagine-video-1.5'],
+      ['Image,Vision,Flow', 'nano-banana-2.1'],
+    ] as const) {
+      expect(isChatModel({ model_name: id, tags, supported_endpoint_types: openaiMedia })).toBe(false)
+    }
+    // Multimodal chat models that only take audio or video as input survive.
+    expect(isChatModel({ model_name: 'gemini-3.8-flash', tags: 'Reasoning,Vision,Audio,1M', supported_endpoint_types: openaiMedia })).toBe(true)
+    expect(isChatModel({ model_name: 'mimo-v2.6-flash', tags: 'Vision,Audio,1M', supported_endpoint_types: openaiMedia })).toBe(true)
+  })
+
   it('fall back to tags when invalid', () => {
     expect(toModel({ model_name: 'm', tags: '272K', context_length: 0 }).contextWindow).toBe(272_000)
     expect(toModel({ model_name: 'm', tags: '272K', context_length: 1.5 }).contextWindow).toBe(272_000)

@@ -30,7 +30,10 @@ export interface TakoPricingModel {
   tags?: string
   enable_groups?: string[]
   supported_endpoint_types?: string[]
-  /** Structured fields Tako may publish; preferred over tag parsing when present. */
+  /** Structured fields Tako may publish; preferred over tag parsing when present.
+   *  `/api/pricing` publishes the resolved token budget as `context_window`;
+   *  `context_length` is the older name for the same slot. */
+  context_window?: number
   context_length?: number
   max_output_tokens?: number
   input_modalities?: string[]
@@ -181,8 +184,14 @@ export function reasoningCapabilityReport(data: readonly TakoPricingModel[], opt
 
 /** Endpoint types that mark a model as something other than a chat model. */
 const NON_CHAT_ENDPOINTS = new Set(['image-generation', 'search', 'speech-tts', 'speech-asr', 'systemone'])
-/** Tags that mark a model as something other than a chat model. */
-const NON_CHAT_TAGS = new Set(['生图', 'Image generation', 'TTS', 'ASR', '工具'])
+/**
+ * Tags that mark a model as something other than a chat model. Only output
+ * modality labels count: `Audio`/`Video`/`Image` alone describe a multimodal
+ * input (e.g. `gemini-3.8-flash` accepts audio) and must not filter a chat
+ * model, whereas `Music`, the video-generation labels, duration/resolution
+ * specs and Google's `Flow` creation-suite tag only appear on generators.
+ */
+const NON_CHAT_TAGS = new Set(['生图', 'Image generation', 'TTS', 'ASR', '工具', 'Music', '视频', '文生视频', '图生视频', '1080p', '3-15s', 'Flow'])
 const CLAUDE_CODE_ONLY_TAG = '仅Claude Code'
 const CHAT_PROTOCOL = 'openai'
 
@@ -212,7 +221,10 @@ function positiveInteger(value: unknown): number | undefined {
 /**
  * The gpt-6 / gpt-6.1 family actually serves 272k; the directory still labels
  * the cards `1.05M`, so the family gets a corrective default instead of the
- * tag. An explicit `context_length` still wins over this default.
+ * tag. An explicit `context_window` / `context_length` still wins over this
+ * default. Note: Tako's own catalog metadata labels the family 450K; if the
+ * routes are ever verified to really serve that, the tags win anyway once they
+ * stop being stamped 272K, and this default only guards the no-metadata path.
  */
 const FAMILY_DEFAULT_CONTEXT: ReadonlyArray<{ pattern: RegExp, contextWindow: number }> = [
   { pattern: /^gpt-6(?:[.-]|$)/, contextWindow: 272_000 },
@@ -259,7 +271,7 @@ function withoutBlankInput(override: TakoModelOverride): TakoModelOverride {
 export function toModel(model: TakoPricingModel): TakoModel {
   const tags = parseTags(model.tags)
   const id = model.model_name.trim()
-  const contextWindow = positiveInteger(model.context_length) ?? familyDefaultContext(id) ?? contextFromTags(tags)
+  const contextWindow = positiveInteger(model.context_window) ?? positiveInteger(model.context_length) ?? familyDefaultContext(id) ?? contextFromTags(tags)
   const maxTokens = positiveInteger(model.max_output_tokens)
   const vision = model.input_modalities !== undefined
     ? model.input_modalities.includes('image')
