@@ -43,13 +43,13 @@ afterEach(() => {
 
 describe('takoImageGenerate', () => {
   it('uses the current public-directory Sunburst model by default', () => {
-    expect(DEFAULT_IMAGE_MODEL).toBe('gpt-image-2.5-sunburst')
+    expect(DEFAULT_IMAGE_MODEL).toBe('gpt-image-2.6-sunburst')
   })
 
-  it('preserves an explicitly selected image model', async () => {
+  it('preserves an explicitly selected image model including legacy gpt-image-2', async () => {
     const fetchImpl = jsonFetch()
-    await takoImageGenerate(http({ fetch: fetchImpl as unknown as typeof fetch }), { prompt: 'a cat', model: 'custom-image' })
-    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).model).toBe('custom-image')
+    await takoImageGenerate(http({ fetch: fetchImpl as unknown as typeof fetch }), { prompt: 'a cat', model: 'gpt-image-2' })
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).model).toBe('gpt-image-2')
   })
 
   it('POSTs /v1/images/generations with Bearer and default model, and maps data[0].url', async () => {
