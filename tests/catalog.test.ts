@@ -193,7 +193,7 @@ describe('image input default', () => {
 })
 
 describe('structured fields', () => {
-  it('win over tags', () => {
+  it('win over tags without forwarding directory max_output_tokens as a request cap', () => {
     const model = toModel({
       model_name: ' m ',
       tags: 'Vision,1M',
@@ -202,10 +202,35 @@ describe('structured fields', () => {
       input_modalities: ['text'],
     })
     expect(model).toEqual({
-      id: 'm', name: 'm', contextWindow: 400_000, maxTokens: 64_000, input: ['text'],
+      id: 'm', name: 'm', contextWindow: 400_000, input: ['text'],
       reasoningEfforts: DEFAULT_REASONING_EFFORTS,
     })
+    expect(model).not.toHaveProperty('maxTokens')
     expect(toModel({ model_name: 'v', input_modalities: ['text', 'image'] }).input).toEqual(['text', 'image'])
+  })
+
+  it('omits maxTokens for capped-context models with large max_output_tokens so DSH auto-compaction stays healthy', () => {
+    const cards: TakoPricingModel[] = [
+      { model_name: 'deepseek-v4.1-flash', tags: 'Vision,1M', supported_endpoint_types: ['openai'], context_window: 400_000, max_output_tokens: 384_000 },
+      { model_name: 'deepseek-v4.1-flash-1214', tags: 'Vision,1M', supported_endpoint_types: ['openai'], context_window: 400_000, max_output_tokens: 384_000 },
+      { model_name: 'gemini-4-carbon', tags: 'Reasoning,Vision,400K', supported_endpoint_types: ['openai'], context_window: 400_000, max_output_tokens: 262_144 },
+      { model_name: 'minimax-m4', tags: 'Vision,1M', supported_endpoint_types: ['openai'], context_window: 400_000, max_output_tokens: 131_072 },
+      { model_name: 'gemini-4-hydrogen', tags: 'Reasoning,Vision,600K', supported_endpoint_types: ['openai'], context_window: 600_000, max_output_tokens: 65_536 },
+    ]
+    const models = buildCatalog(cards)
+    for (const model of models) {
+      expect(model).not.toHaveProperty('maxTokens')
+    }
+    expect(byId(models, 'deepseek-v4.1-flash')?.contextWindow).toBe(400_000)
+    expect(byId(models, 'gemini-4-carbon')?.contextWindow).toBe(400_000)
+    expect(byId(models, 'gemini-4-hydrogen')?.contextWindow).toBe(600_000)
+
+    // Explicit user overrides still apply a per-request maxTokens cap when requested.
+    const overridden = buildCatalog(cards, {
+      overrides: { 'deepseek-v4.1-flash': { maxTokens: 32_768 } },
+    })
+    expect(byId(overridden, 'deepseek-v4.1-flash')?.maxTokens).toBe(32_768)
+    expect(byId(overridden, 'gemini-4-carbon')).not.toHaveProperty('maxTokens')
   })
 
   it('reads the context_window field the live directory publishes', () => {
