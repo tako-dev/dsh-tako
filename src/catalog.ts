@@ -32,7 +32,9 @@ export interface TakoPricingModel {
   supported_endpoint_types?: string[]
   /** Structured fields Tako may publish; preferred over tag parsing when present.
    *  `/api/pricing` publishes the resolved token budget as `context_window`;
-   *  `context_length` is the older name for the same slot. */
+   *  `context_length` is the older name for the same slot.
+   *  `max_output_tokens` is a physical model capability published for display
+   *  and is intentionally NOT mapped into `TakoModel.maxTokens` (see ADR-0001). */
   context_window?: number
   context_length?: number
   max_output_tokens?: number
@@ -305,17 +307,28 @@ function withoutBlankInput(override: TakoModelOverride): TakoModelOverride {
   return input !== undefined && input.length > 0 ? { ...rest, input } : rest
 }
 
-/** Map one chat card to a model profile; structured fields win over tags. */
+/**
+ * Map one chat card to a model profile; structured fields win over tags.
+ *
+ * Intentionally omits `maxTokens` even when `/api/pricing` publishes
+ * `max_output_tokens`: `llm-pi-ai` treats an explicit per-model `maxTokens`
+ * as a deployment per-request output reservation (`defaultMaxTokens` →
+ * `header.config.maxTokens`) that `compaction-basic` subtracts in full from
+ * `contextWindow` before reserving `headroomTokens` (65,536). Because Tako
+ * caps `context_window` (400K) while publishing physical 1M-window
+ * `max_output_tokens` (e.g. 384K on `deepseek-v4.1-flash`, 262K on
+ * `gemini-4-carbon`), forwarding it breaks or severely depresses automatic
+ * compaction. Explicit user `overrides[id].maxTokens` still apply in
+ * `buildCatalog`. See `decisions/ADR-0001-omit-catalog-max-tokens.md`.
+ */
 export function toModel(model: TakoPricingModel): TakoModel {
   const tags = parseTags(model.tags)
   const id = model.model_name.trim()
   const contextWindow = positiveInteger(model.context_window) ?? positiveInteger(model.context_length) ?? familyDefaultContext(id) ?? contextFromTags(tags)
-  const maxTokens = positiveInteger(model.max_output_tokens)
   return {
     id,
     name: id,
     ...contextWindow === undefined ? {} : { contextWindow },
-    ...maxTokens === undefined ? {} : { maxTokens },
     input: supportsImageInput(model, tags) ? ['text', 'image'] : ['text'],
     reasoningEfforts: declaredEfforts(model.reasoning_levels) ?? { ...DEFAULT_REASONING_EFFORTS },
   }

@@ -11,6 +11,7 @@
 2. **Catalog Filtering & Context Window Rules (`src/`)**:
    - Keep only chat-capable OpenAI-compatible models; filter out pure image/audio/video/music/search endpoints, `jev-*`, and Claude-Code-only restricted models.
    - Prefer structured `context_window` / `context_length` fields over capacity tags (`272K`, `400K`, `1M`), ignore parameter-count tags (`31B`), and preserve explicit text-only detection (`TextOnly` / `NoVision` / `input_modalities` without `image`).
+   - Never copy directory `max_output_tokens` into `TakoModel.maxTokens` (`llm-pi-ai` treats per-model `maxTokens` as a per-request output reservation subtracted from `contextWindow` by `compaction-basic`; see `decisions/ADR-0001-omit-catalog-max-tokens.md`); honor `maxTokens` only from explicit user `overrides`.
 3. **Browser Client Bundle Constraints (`client/client.js`)**:
    - `dsh` loads `client/client.js` as a classic browser `<script>`, **NOT** an ES module: **never** use `import.meta`, top-level `import`/`export`, or Node-only globals inside `client/`.
    - Serve custom UI icons via inline SVG / data URLs so packaged `.tgz` installs render without broken static asset paths.
